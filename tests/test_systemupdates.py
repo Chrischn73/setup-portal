@@ -181,9 +181,23 @@ def test_check_fehler_behaelt_alten_stand(portal):
 def test_karte(portal):
     portal.pruefe_systempakete()
     k = portal.render_system_card([{"id": "honigbox", "label": "BeeTown HonigBox"}])
-    for text in ("2 Updates", "Wartende Pakete (2)", "Zurückgehalten (3)", "Kernel/Firmware", "Kamera",
+    for text in ("2 optionale Updates", "Wartende Pakete (2)", "Zurückgehalten (3)", "Kernel/Firmware", "Kamera",
                  "BeeTown HonigBox", "startSystemUpgrade()"):
         assert text in k, text
+
+
+def test_karte_beunruhigt_nicht(portal):
+    """Nur Zurueckgehaltenes: gruen "aktuell", Knopf und Listen zugeklappt."""
+    (portal.T / "sim").write_text(GEHALTEN)
+    portal.pruefe_systempakete()
+    k = portal.render_system_card([])
+    offen, zu = k.split("Für Fortgeschrittene", 1)
+    assert 'pill-ok">aktuell' in offen and "pill-warn" not in offen and "zurückgehalten" not in offen.lower()
+    assert "startSystemUpgrade()" not in offen and "startSystemUpgrade()" in zu and "Zurückgehalten (3)" in zu
+    assert "nichts zu tun" in offen
+    (portal.T / "reboot-required").touch()
+    assert "nichts zu tun" not in portal.render_system_card([])
+    assert k.count("<details") == k.count("</details>") == 2 and "<details class=\"more\" open" not in k
 
 
 @pytest.fixture

@@ -131,7 +131,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-PORTAL_VERSION = "1.8.30"
+PORTAL_VERSION = "1.8.31"
 
 PORTAL_DIR = "/opt/setup-portal"
 # Jede App legt hier per eigenem install.sh genau eine Datei <app-id>.json
@@ -1307,7 +1307,8 @@ function startInstallRun(appId) {{
 function startSystemUpgrade() {{
   if (!confirm('Jetzt alle Pakete des Raspberry Pi aktualisieren?\\n\\n' +
                'Das dauert einige Minuten. Bitte solange nicht den Strom trennen. ' +
-               'Auch Kernel und Kamera-Software können dabei sein, danach bitte die Kamera testen.')) {{
+               'Auch Kernel und Kamera-Software können dabei sein. Das lässt sich nicht rückgängig machen. ' +
+               'Danach bitte die Kamera testen.')) {{
     return false;
   }}
   var content = openUpdateModal('Systemupdates…',
@@ -3946,7 +3947,7 @@ def _system_platz_fehler():
 
 
 def start_system_upgrade():
-    """Knopf "Jetzt alle Pakete aktualisieren". Liefert (True, None) oder
+    """Knopf "Alle Pakete aktualisieren". Liefert (True, None) oder
     (False, Fehlertext)."""
     with _SYSTEM_START_LOCK:  # Doppeltippen
         if update_lock_holder():
@@ -4070,17 +4071,20 @@ def _paket_liste_html(eintraege):
 
 
 def render_system_card(apps):
+    """Karte "Systemupdates". Bewusst unauffaellig (seit v1.8.31): Wartende oder
+    zurueckgehaltene Pakete sind kein Problem, um das sich ein Kunde kuemmern
+    muss. Knopf und Listen stecken deshalb hinter "Fuer Fortgeschrittene"."""
     if not IS_PI:
         return ""
     stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
     pakete, gehalten = stand.get("pakete") or [], stand.get("gehalten") or []
     zeit = lambda ts: time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
     if "pakete" not in stand:
-        pill = _version_pill("noch nicht geprüft", "warn")
+        pill = _version_pill("noch nicht geprüft", "stale")
     elif pakete:
-        pill = _version_pill(f"{len(pakete)} Updates" if len(pakete) > 1 else "1 Update", "warn")
+        pill = _version_pill(f"{len(pakete)} optionale Updates" if len(pakete) > 1 else "1 optionales Update", "stale")
     else:
-        pill = _version_pill("aktuell", "ok") if not gehalten else _version_pill(f"{len(gehalten)} zurückgehalten", "warn")
+        pill = _version_pill("aktuell", "ok")
     teile = []
     if stand.get("geprueft"):
         teile.append(f"Zuletzt geprüft: {zeit(stand['geprueft'])}")
@@ -4098,8 +4102,8 @@ def render_system_card(apps):
                                         for p in pakete]) + "</details>")
     if gehalten:
         listen += (f'<details class="more"><summary>Zurückgehalten ({len(gehalten)})</summary>'
-                   '<p class="muted small">Diese Updates würden ein anderes Paket entfernen oder ersetzen. '
-                   'Das macht der Knopf absichtlich nicht.</p>'
+                   '<p class="muted small">Kein Fehler: Diese Updates würden ein anderes Paket entfernen oder '
+                   'ersetzen. Das macht der Knopf absichtlich nicht.</p>'
                    + _paket_liste_html([(n, "") for n in gehalten]) + "</details>")
     # Mit HonigBox auf dem Pi steuert sie den Neustart, BeeTown zeigt dann nur einen Hinweis.
     ids = {a["id"]: a for a in apps}
@@ -4111,12 +4115,16 @@ def render_system_card(apps):
 <h2>🛡️ Systemupdates</h2>
 <div class="ver-line">Raspberry Pi {pill}</div>
 <p class="small">{"<br>".join(teile)}</p>
+<p class="muted small">Sicherheitsupdates kommen automatisch einmal pro Woche.{'' if grund else ' Hier ist nichts zu tun.'}</p>
+{wo}
+<details class="more">
+<summary>Für Fortgeschrittene</summary>
+<p class="muted small">Normalerweise nicht nötig. Der Knopf aktualisiert auch Kernel, Firmware und
+Kamera-Software. Das lässt sich nicht rückgängig machen, deshalb vorher am besten ein Abbild der SD-Karte anlegen.</p>
 {fehler}
 {listen}
-<button type="button" class="{'' if pakete else 'btn-small btn-quiet'}" style="margin-top:.9rem;" onclick="return startSystemUpgrade()">⬇ Jetzt alle Pakete aktualisieren</button>
-<p class="muted small">Sicherheitsupdates kommen automatisch einmal pro Woche. Für alles andere, z. B. Kernel
-und Firmware, ist dieser Knopf da.</p>
-{wo}
+<button type="button" class="btn-small btn-quiet" style="margin-top:.9rem;" onclick="return startSystemUpgrade()">⬇ Alle Pakete aktualisieren</button>
+</details>
 </div>"""
 
 
