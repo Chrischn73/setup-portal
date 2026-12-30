@@ -99,6 +99,8 @@ kein Foto-Handling, nichts), es kennt nur das generische Schema.
   Pakete, Neustart noetig?, Knopf fuer ein volles apt-get upgrade. Laeuft als
   eigene systemd-run-Einheit (CLI --system-upgrade), siehe Abschnitt
   "Systemupdates". Kein automatisches Upgrade, kein automatischer Neustart.
+  Wurden seit der letzten Pruefung Pakete geaendert, prueft sie sich selbst
+  neu und laedt nur die Karte nach (/update/system-karte, seit v1.8.32).
 - Nutzungszaehler: --check-update laedt einmal pro Tag ein kleines Asset
   aus dem Release STATS_RELEASE_TAG des App-Repos; GitHub zaehlt die
   Downloads (download_count). Es wird nichts mitgesendet.
@@ -131,7 +133,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-PORTAL_VERSION = "1.8.31"
+PORTAL_VERSION = "1.8.32"
 
 PORTAL_DIR = "/opt/setup-portal"
 # Jede App legt hier per eigenem install.sh genau eine Datei <app-id>.json
@@ -1304,6 +1306,29 @@ function startInstallRun(appId) {{
   startJob('/update/run-install/' + appId, null, appId, content);
   return false;
 }}
+// Solange der Paketstand noch ermittelt wird: nur die Karte nachladen (nicht
+// die ganze Seite, die fragt GitHub ab). Gibt nach etwa 2 Minuten auf.
+function warteAufPaketstand(versuch) {{
+  var hinweis = document.getElementById('system-wartet');
+  if (!hinweis) {{ return; }}
+  if (versuch > 40) {{
+    hinweis.textContent = 'Der Paketstand wird noch ermittelt. Bitte die Seite später neu laden.';
+    return;
+  }}
+  setTimeout(function() {{
+    fetch('/update/system-karte', {{cache: 'no-store'}}).then(function(r) {{
+      if (!r.ok) {{ throw new Error(r.status); }}
+      return r.text();
+    }}).then(function(t) {{
+      // Wartet die Karte noch, bleibt die alte stehen: Aufgeklapptes klappt sonst zu.
+      if (t && t.indexOf('id="system-wartet"') < 0) {{
+        document.getElementById('system-karte').outerHTML = t;
+      }}
+    }}).catch(function() {{}}).then(function() {{ warteAufPaketstand(versuch + 1); }});
+  }}, 3000);
+}}
+warteAufPaketstand(1);
+
 function startSystemUpgrade() {{
   if (!confirm('Jetzt alle Pakete des Raspberry Pi aktualisieren?\\n\\n' +
                'Das dauert einige Minuten. Bitte solange nicht den Strom trennen. ' +
@@ -3713,6 +3738,8 @@ def _download_and_run_install_script(github_repo, install_script_path, label, re
         markiere_auto_neustart(["alle"])
         result = subprocess.run(["bash", script], cwd=src_root, capture_output=True, text=True, timeout=1800)
         markiere_auto_neustart(["alle"])
+        # install.sh aktualisiert auch Pakete - auch nach einem Fehlschlag.
+        starte_system_check()
         if result.returncode == 0:
             return True, f"{label}: install.sh wurde erfolgreich ausgefuehrt.", script_hash
         fehlerausgabe = (result.stderr or result.stdout or "").strip()[-800:]
@@ -3790,6 +3817,7 @@ BOOT_DIR = "/boot/firmware"
 SYSTEM_MIN_FREI = 500 * 1024 * 1024
 SYSTEM_MIN_FREI_BOOT = 100 * 1024 * 1024
 SYSTEM_PRUEFUNG_ALLE_S = 20 * 3600
+SYSTEM_PRUEFUNG_ABSTAND_S = 60  # hoechstens so oft vom Seitenaufruf aus starten
 APT_LISTEN_MAX_ALTER_S = 7 * 86400
 # So lange darf zwischen Knopfdruck und Sperre des eigentlichen Laufs vergehen.
 SYSTEM_START_FRIST_S = 60
@@ -3860,6 +3888,9 @@ def pruefe_systempakete(listen_holen=False):
         ok, ausgabe = _apt(["apt-get", *APT_OPTIONEN, "update"], timeout=1200)
         if not ok:
             fehler = "Paketlisten konnten nicht geladen werden: " + ausgabe.strip()[-300:]
+    # Zeitpunkt VOR der Simulation: Aendert sich waehrenddessen ein Paket, gilt
+    # das Ergebnis gleich wieder als veraltet (siehe paketstand_veraltet()).
+    beginn = time.time()
     ok, ausgabe = _apt(["apt-get", "-s", *APT_UPGRADE], timeout=300)
     stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
     if ok:
@@ -3867,9 +3898,26 @@ def pruefe_systempakete(listen_holen=False):
         stand.update(pakete=pakete, gehalten=gehalten)
     else:
         fehler = "Paketstand konnte nicht ermittelt werden: " + ausgabe.strip()[-300:]
-    stand.update(geprueft=time.time(), fehler=fehler)
+        if paketstand_veraltet(stand):  # alte Listen waeren falsch, nicht nur alt
+            stand.pop("pakete", None)
+            stand.pop("gehalten", None)
+    stand.update(geprueft=beginn, fehler=fehler)
     _schreibe_json_atomar(SYSTEM_PAKETE_PATH, stand)
     return stand
+
+
+def paketstand_veraltet(stand):
+    """True, wenn seit der letzten Pruefung Pakete geaendert wurden (install.sh,
+    unattended-upgrades, apt per SSH) - die gemerkte Liste stimmt dann nicht
+    mehr. Eine Aenderung "in der Zukunft" (Uhr war verstellt) zaehlt nicht,
+    sonst bliebe die Karte dauerhaft auf "wird neu geprueft"."""
+    geprueft = stand.get("geprueft")
+    if not isinstance(geprueft, (int, float)):
+        return False
+    try:
+        return geprueft < os.path.getmtime(DPKG_LOG) <= time.time()
+    except OSError:
+        return False
 
 
 def run_system_check():
@@ -3897,15 +3945,33 @@ def _systemd_run(unit, option):
 
 
 def starte_system_check(nur_wenn_unbekannt=False):
-    """Paketstand im Hintergrund ermitteln, hoechstens etwa einmal am Tag."""
+    """Paketstand im Hintergrund ermitteln: hoechstens etwa einmal am Tag oder
+    wenn sich seitdem Pakete geaendert haben."""
     if not IS_PI:
         return
-    geprueft = _lese_json_dict(SYSTEM_PAKETE_PATH).get("geprueft")
-    if geprueft and (nur_wenn_unbekannt or time.time() - geprueft < SYSTEM_PRUEFUNG_ALLE_S):
+    stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
+    geprueft = stand.get("geprueft")
+    if (geprueft and not paketstand_veraltet(stand)
+            and (nur_wenn_unbekannt or time.time() - geprueft < SYSTEM_PRUEFUNG_ALLE_S)):
         return
     fehler = _systemd_run("setup-portal-paketcheck", "--system-check")
     if fehler:
         print(f"Paketcheck konnte nicht gestartet werden: {fehler}", file=sys.stderr)
+
+
+_paketcheck_versucht = float("-inf")
+
+
+def _paketcheck_vom_seitenaufruf():
+    """Startet die Pruefung hoechstens einmal pro SYSTEM_PRUEFUNG_ABSTAND_S und
+    nie waehrend eines Updates (dessen Pakete aendern sich ja gerade noch)."""
+    global _paketcheck_versucht
+    with _SYSTEM_START_LOCK:
+        if (update_lock_info() is not None
+                or time.monotonic() - _paketcheck_versucht < SYSTEM_PRUEFUNG_ABSTAND_S):
+            return
+        _paketcheck_versucht = time.monotonic()
+    starte_system_check()
 
 
 def system_lauf_status():
@@ -4077,16 +4143,26 @@ def render_system_card(apps):
     if not IS_PI:
         return ""
     stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
-    pakete, gehalten = stand.get("pakete") or [], stand.get("gehalten") or []
+    veraltet = paketstand_veraltet(stand)
+    wartet = veraltet or not stand.get("geprueft")
+    if wartet:
+        _paketcheck_vom_seitenaufruf()
+    # Veraltete Listen gar nicht erst zeigen: Direkt nach einem Update standen
+    # hier sonst noch die gerade installierten Pakete (2026-12-30).
+    pakete, gehalten = ([], []) if veraltet else (stand.get("pakete") or [], stand.get("gehalten") or [])
     zeit = lambda ts: time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
-    if "pakete" not in stand:
+    if wartet:
+        pill = _version_pill("wird geprüft …", "stale")
+    elif "pakete" not in stand:
         pill = _version_pill("noch nicht geprüft", "stale")
     elif pakete:
         pill = _version_pill(f"{len(pakete)} optionale Updates" if len(pakete) > 1 else "1 optionales Update", "stale")
     else:
         pill = _version_pill("aktuell", "ok")
     teile = []
-    if stand.get("geprueft"):
+    if wartet:
+        teile.append('<span id="system-wartet">Der Paketstand wird gerade neu ermittelt …</span>')
+    elif stand.get("geprueft"):
         teile.append(f"Zuletzt geprüft: {zeit(stand['geprueft'])}")
     try:
         teile.append(f"Letzte Paketänderung: {zeit(os.path.getmtime(DPKG_LOG))}")
@@ -4111,7 +4187,7 @@ def render_system_card(apps):
     wo = (f'<p class="muted small">Automatischer Neustart: einstellbar in {html.escape(app["label"])} '
           'unter Einstellungen → Systemupdates.</p>' if app else "")
     return f"""
-<div class="msg app-section">
+<div class="msg app-section" id="system-karte">
 <h2>🛡️ Systemupdates</h2>
 <div class="ver-line">Raspberry Pi {pill}</div>
 <p class="small">{"<br>".join(teile)}</p>
@@ -4711,6 +4787,11 @@ class BaseHandler(BaseHTTPRequestHandler):
             return
         if path == "/update":
             self._send_html(render_update_overview())
+            return
+        if path == "/update/system-karte":
+            # Nur diese Karte, ohne GitHub-Abfrage - die Seite fragt hier nach,
+            # solange der Paketstand noch ermittelt wird.
+            self._send_html(render_system_card(load_apps()))
             return
         if path == "/update/self-update-check/status":
             self._send_json(read_self_update_check_state())

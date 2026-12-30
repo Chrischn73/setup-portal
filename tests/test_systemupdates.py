@@ -23,7 +23,7 @@ GEHALTEN = ("The following packages have been kept back:\n  libcamera-ipa librpi
 APT = """#!/bin/sh
 echo "$(basename $0) $*" >> "$T/aufrufe"
 case " $* " in
-  *" -s "*) cat "$T/sim"; exit 0;;
+  *" -s "*) [ -e "$T/fehler_sim" ] && { echo "E: Sperre"; exit 100; }; cat "$T/sim"; exit 0;;
   *" --download-only "*) [ -e "$T/fehler_download" ] && { echo "E: Failed to fetch"; exit 100; }; exit 0;;
   *" update "*) [ -e "$T/fehler_update" ] && { echo "E: kein Netz"; exit 100; }; exit 0;;
   *" upgrade "*) [ -e "$T/fehler_upgrade" ] && { echo "E: dpkg kaputt"; exit 100; }; : > "$T/sim"; exit 0;;
@@ -200,6 +200,92 @@ def test_karte_beunruhigt_nicht(portal):
     assert k.count("<details") == k.count("</details>") == 2 and "<details class=\"more\" open" not in k
 
 
+def _pakete_geaendert(sp, versatz=-1):
+    """Paketaenderung vor 1 s, letzte Pruefung vor 60 s."""
+    stand = sp._lese_json_dict(sp.SYSTEM_PAKETE_PATH)
+    stand["geprueft"] = time.time() - 60
+    sp._schreibe_json_atomar(sp.SYSTEM_PAKETE_PATH, stand)
+    (sp.T / "dpkg.log").touch()
+    os.utime(sp.T / "dpkg.log", (time.time() + versatz,) * 2)
+
+
+def _checks(sp):
+    return [a for a in sp.aufrufe() if "--system-check" in a]
+
+
+def test_karte_nach_paketaenderung(portal):
+    """2026-12-30: install.sh hatte die Kamera-Pakete aktualisiert, die Karte
+    nannte sie trotzdem weiter als zurueckgehalten."""
+    portal.pruefe_systempakete()
+    assert "system-wartet" not in portal.render_system_card([]) and _checks(portal) == []
+    _pakete_geaendert(portal)
+    k = portal.render_system_card([])
+    assert "wird geprüft" in k and "system-wartet" in k
+    assert "Zurückgehalten" not in k and "Wartende Pakete" not in k and "Zuletzt geprüft" not in k
+    portal.render_system_card([])  # zweiter Aufruf startet nichts
+    assert len(_checks(portal)) == 1
+    (portal.T / "sim").write_text("0 upgraded\n")
+    portal.run_system_check()
+    k = portal.render_system_card([])
+    assert 'pill-ok">aktuell' in k and "system-wartet" not in k and "Zurückgehalten" not in k
+
+
+def test_veraltet_grenzfaelle(portal):
+    portal.pruefe_systempakete()
+    assert not portal.paketstand_veraltet({}) and not portal.paketstand_veraltet({"geprueft": time.time()})
+    _pakete_geaendert(portal, versatz=3600)  # Uhr war verstellt
+    assert not portal.paketstand_veraltet(portal._lese_json_dict(portal.SYSTEM_PAKETE_PATH))
+
+
+def test_aenderung_waehrend_der_pruefung(portal, monkeypatch):
+    echt = portal._apt
+
+    def apt(cmd, **kw):
+        erg = echt(cmd, **kw)
+        (portal.T / "dpkg.log").touch()
+        return erg
+    monkeypatch.setattr(portal, "_apt", apt)
+    assert portal.paketstand_veraltet(portal.pruefe_systempakete())
+
+
+def test_keine_pruefung_waehrend_eines_updates(portal):
+    portal.pruefe_systempakete()
+    _pakete_geaendert(portal)
+    with portal.try_acquire_update_lock("Update BeeTown", "imkerei"):
+        assert "wird geprüft" in portal.render_system_card([]) and _checks(portal) == []
+    portal.render_system_card([])
+    assert len(_checks(portal)) == 1
+
+
+def test_pruefung_scheitert_nach_aenderung(portal):
+    portal.pruefe_systempakete()
+    _pakete_geaendert(portal)
+    (portal.T / "fehler_sim").touch()
+    portal.pruefe_systempakete()
+    k = portal.render_system_card([])
+    assert "noch nicht geprüft" in k and "Sperre" in k and "Zurückgehalten" not in k and "Wartende" not in k
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_pruefung_nach_install_sh(portal, monkeypatch, code):
+    import io
+    import tarfile
+    portal.pruefe_systempakete()
+    _pakete_geaendert(portal, versatz=-30)
+    puffer = io.BytesIO()
+    with tarfile.open(fileobj=puffer, mode="w:gz") as tar:
+        text = f"exit {code}\n".encode()
+        info = tarfile.TarInfo("repo/setup/install.sh")
+        info.size = len(text)
+        tar.addfile(info, io.BytesIO(text))
+    puffer.seek(0)
+    monkeypatch.setattr(portal.urllib.request, "urlopen", lambda *a, **k: puffer)
+    os.symlink("/bin/bash", portal.T / "bin" / "bash")
+    ok, _detail, h = portal._download_and_run_install_script(
+        "x/y", "setup/install.sh", "HonigBox", release={"tarball_url": "http://unbenutzt.invalid/"})
+    assert ok is (code == 0) and h and len(_checks(portal)) == 1
+
+
 @pytest.fixture
 def netz(portal):
     srv = portal.ThreadingHTTPServer(("127.0.0.1", 0), portal.BaseHandler)
@@ -212,6 +298,13 @@ def netz(portal):
         return r.status, r.read()
     yield anfrage
     srv.shutdown()
+
+
+def test_karte_einzeln_ohne_github(portal, netz, monkeypatch):
+    monkeypatch.setattr(portal, "_fetch_latest_release_for_repo", lambda repo: pytest.fail("GitHub gefragt"))
+    portal.pruefe_systempakete()
+    status, text = netz("GET", "/update/system-karte")
+    assert status == 200 and text.decode().strip().startswith('<div class="msg app-section" id="system-karte">')
 
 
 def test_routen(portal, netz):
