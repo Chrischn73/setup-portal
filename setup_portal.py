@@ -95,6 +95,10 @@ kein Foto-Handling, nichts), es kennt nur das generische Schema.
   Laeufe warten, Web-Aktionen melden sofort, was gerade laeuft. Die
   systemneustart.py der Apps pruefen dieselbe Datei. Siehe
   try_acquire_update_lock().
+- /update: Karte "Systemupdates" (nur Raspberry Pi, seit v1.8.30): wartende
+  Pakete, Neustart noetig?, Knopf fuer ein volles apt-get upgrade. Laeuft als
+  eigene systemd-run-Einheit (CLI --system-upgrade), siehe Abschnitt
+  "Systemupdates". Kein automatisches Upgrade, kein automatischer Neustart.
 - Nutzungszaehler: --check-update laedt einmal pro Tag ein kleines Asset
   aus dem Release STATS_RELEASE_TAG des App-Repos; GitHub zaehlt die
   Downloads (download_count). Es wird nichts mitgesendet.
@@ -102,6 +106,7 @@ kein Foto-Handling, nichts), es kennt nur das generische Schema.
 Nur Python-Standardbibliothek.
 """
 import fcntl
+import glob
 import hashlib
 import html
 import http.client
@@ -126,7 +131,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-PORTAL_VERSION = "1.8.29"
+PORTAL_VERSION = "1.8.30"
 
 PORTAL_DIR = "/opt/setup-portal"
 # Jede App legt hier per eigenem install.sh genau eine Datei <app-id>.json
@@ -328,13 +333,13 @@ def try_acquire_update_lock(what, state_key=None):
     return f
 
 
-def acquire_update_lock_waiting(what, max_wait_s):
+def acquire_update_lock_waiting(what, max_wait_s, state_key=None):
     """Wie try_acquire_update_lock(), wartet aber bis zu max_wait_s Sekunden -
     fuer die Hintergrund-Laeufe per Timer, die es nicht eilig haben."""
     deadline = time.time() + max_wait_s
     announced = False
     while True:
-        lock = try_acquire_update_lock(what)
+        lock = try_acquire_update_lock(what, state_key)
         if lock:
             return lock
         if time.time() >= deadline:
@@ -1149,6 +1154,7 @@ PAGE_UPDATE = """<!doctype html>
 {run_status}
 {summary}
 {app_sections}
+{system_card}
 {self_update_card}
 <a class="btn" href="/">← Zurück zur Übersicht</a>
 
@@ -1296,6 +1302,18 @@ function startInstallRun(appId) {{
     'Lädt die neueste Version von GitHub und führt deren install.sh aus. ' +
     'Das kann einige Minuten dauern – bitte die Seite nicht schließen.');
   startJob('/update/run-install/' + appId, null, appId, content);
+  return false;
+}}
+function startSystemUpgrade() {{
+  if (!confirm('Jetzt alle Pakete des Raspberry Pi aktualisieren?\\n\\n' +
+               'Das dauert einige Minuten. Bitte solange nicht den Strom trennen. ' +
+               'Auch Kernel und Kamera-Software können dabei sein, danach bitte die Kamera testen.')) {{
+    return false;
+  }}
+  var content = openUpdateModal('Systemupdates…',
+    'Pakete werden heruntergeladen und installiert. Du kannst die Seite schließen, ' +
+    'das Update läuft auf dem Gerät weiter.');
+  startJob('/update/system', null, '_system', content);
   return false;
 }}
 function updateVersionSwitchButton(select, appId) {{
@@ -3750,6 +3768,358 @@ def _run_install_script_in_background(app):
         _set_update_state(app_id, done=True, ok=False, detail=f"Unerwarteter Fehler: {e}")
 
 
+# --------------------------------------------------------------------------
+# Systemupdates (nur Raspberry Pi, seit v1.8.30)
+#
+# unattended-upgrades (install.sh der Apps) holt nur Debian-Sicherheitsupdates.
+# Kernel, Firmware und Kamera kamen bisher nur mit einem install.sh-Lauf. Hier
+# laesst sich ein volles Upgrade von Hand starten. Bewusst NICHT automatisch:
+# ein neuer Kernel oder Kamera-Stack kann die Kamera lahmlegen.
+# --------------------------------------------------------------------------
+
+SYSTEM_KEY = "_system"  # Pseudo-ID fuer /update/status/ und die Update-Sperre
+SYSTEM_WHAT = "Systemupdates"
+SYSTEM_PAKETE_PATH = os.path.join(STATE_DIR, "system_pakete.json")
+SYSTEM_LAUF_PATH = os.path.join(STATE_DIR, "system_lauf.json")
+APT_LISTEN_DIR = "/var/lib/apt/lists"
+DPKG_LOG = "/var/log/dpkg.log"
+MODULES_DIR = "/lib/modules"
+REBOOT_REQUIRED_PATH = "/run/reboot-required"
+BOOT_DIR = "/boot/firmware"
+SYSTEM_MIN_FREI = 500 * 1024 * 1024
+SYSTEM_MIN_FREI_BOOT = 100 * 1024 * 1024
+SYSTEM_PRUEFUNG_ALLE_S = 20 * 3600
+APT_LISTEN_MAX_ALTER_S = 7 * 86400
+# So lange darf zwischen Knopfdruck und Sperre des eigentlichen Laufs vergehen.
+SYSTEM_START_FRIST_S = 60
+# Wie install.sh der Apps: auf andere apt-Laeufe warten, eigene Configs behalten.
+APT_OPTIONEN = ["-o", "DPkg::Lock::Timeout=600", "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold"]
+# --with-new-pkgs: ein neuer Kernel ist ein NEUES Paket, ohne die Option haelt
+# apt-get ihn zurueck. Entfernt wird bei "upgrade" nie etwas (anders als bei
+# full-upgrade) - braucht ein Update das, bleibt es "zurueckgehalten".
+APT_UPGRADE = ["--with-new-pkgs", "upgrade"]
+KAMERA_PAKET_RE = re.compile(r"^(rpicam|librpicam|libcamera|libpisp)")
+KERNEL_PAKET_RE = re.compile(r"^(linux-|raspi-firmware|rpi-eeprom|firmware-)")
+_SYSTEM_START_LOCK = threading.Lock()
+
+
+def _lese_json_dict(pfad):
+    try:
+        with open(pfad) as f:
+            daten = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return daten if isinstance(daten, dict) else {}
+
+
+def _schreibe_json_atomar(pfad, daten):
+    os.makedirs(os.path.dirname(pfad), exist_ok=True)
+    tmp = pfad + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(daten, f)
+    os.replace(tmp, pfad)
+
+
+def _apt(args, timeout=None):
+    """Ruft apt-get/dpkg auf, ohne Rueckfragen und mit englischer Ausgabe
+    (wird ausgewertet). Liefert (ok, Ausgabe)."""
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", APT_LISTCHANGES_FRONTEND="none", LC_ALL="C")
+    env.setdefault("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    try:
+        erg = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="replace", env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"{args[0]} hat zu lange gedauert (Timeout)."
+    except OSError as e:
+        return False, str(e)
+    return erg.returncode == 0, erg.stdout
+
+
+def parse_apt_simulation(text):
+    """Wertet "apt-get -s upgrade" (LC_ALL=C) aus: ([{name, alt, neu}], [zurueckgehalten])."""
+    pakete, gehalten, im_block = [], [], False
+    for zeile in text.splitlines():
+        if im_block and zeile.startswith("  "):
+            gehalten += zeile.split()
+            continue
+        im_block = "have been kept back" in zeile
+        m = re.match(r"^Inst (\S+)(?: \[([^\]]*)\])? \((\S+)", zeile)
+        if m:
+            pakete.append({"name": m.group(1), "alt": m.group(2) or "", "neu": m.group(3)})
+    return pakete, gehalten
+
+
+def pruefe_systempakete(listen_holen=False):
+    """Ermittelt die wartenden Pakete und merkt sie fuer die Karte. Die
+    Simulation dauert auf dem Pi einige Sekunden - deshalb nie beim
+    Seitenaufruf. Bei einem Fehler bleibt der alte Stand mit Hinweis."""
+    fehler = None
+    if listen_holen:
+        ok, ausgabe = _apt(["apt-get", *APT_OPTIONEN, "update"], timeout=1200)
+        if not ok:
+            fehler = "Paketlisten konnten nicht geladen werden: " + ausgabe.strip()[-300:]
+    ok, ausgabe = _apt(["apt-get", "-s", *APT_UPGRADE], timeout=300)
+    stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
+    if ok:
+        pakete, gehalten = parse_apt_simulation(ausgabe)
+        stand.update(pakete=pakete, gehalten=gehalten)
+    else:
+        fehler = "Paketstand konnte nicht ermittelt werden: " + ausgabe.strip()[-300:]
+    stand.update(geprueft=time.time(), fehler=fehler)
+    _schreibe_json_atomar(SYSTEM_PAKETE_PATH, stand)
+    return stand
+
+
+def run_system_check():
+    """CLI --system-check (nachts, siehe starte_system_check())."""
+    try:
+        alter = time.time() - os.path.getmtime(APT_LISTEN_DIR)
+    except OSError:
+        alter = APT_LISTEN_MAX_ALTER_S + 1
+    stand = pruefe_systempakete(listen_holen=alter > APT_LISTEN_MAX_ALTER_S)
+    print(f"Systemupdates: {len(stand.get('pakete') or [])} wartend, "
+          f"{len(stand.get('gehalten') or [])} zurueckgehalten. {stand.get('fehler') or ''}", file=sys.stderr)
+
+
+def _systemd_run(unit, option):
+    """Startet dieses Skript als eigene transiente Einheit: ein Neustart des
+    Portals (Selbst-Update, needrestart nach dem Upgrade) bricht sie nicht ab.
+    Liefert None oder den Fehlertext."""
+    try:
+        erg = subprocess.run(["systemd-run", "--no-block", "--collect", f"--unit={unit}",
+                              sys.executable, os.path.abspath(__file__), option],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return None if erg.returncode == 0 else (erg.stderr or erg.stdout or "unbekannter Fehler").strip()[-300:]
+
+
+def starte_system_check(nur_wenn_unbekannt=False):
+    """Paketstand im Hintergrund ermitteln, hoechstens etwa einmal am Tag."""
+    if not IS_PI:
+        return
+    geprueft = _lese_json_dict(SYSTEM_PAKETE_PATH).get("geprueft")
+    if geprueft and (nur_wenn_unbekannt or time.time() - geprueft < SYSTEM_PRUEFUNG_ALLE_S):
+        return
+    fehler = _systemd_run("setup-portal-paketcheck", "--system-check")
+    if fehler:
+        print(f"Paketcheck konnte nicht gestartet werden: {fehler}", file=sys.stderr)
+
+
+def system_lauf_status():
+    """Stand des letzten/laufenden Upgrades im Format von UPDATE_STATE. Steht
+    es auf "laeuft", obwohl niemand mehr die Sperre haelt, wurde es
+    abgebrochen (Stromausfall, Neustart)."""
+    lauf = _lese_json_dict(SYSTEM_LAUF_PATH)
+    if not lauf:
+        return {"done": True, "ok": None, "detail": None}
+    if lauf.get("done") is False:
+        info = update_lock_info()
+        gestartet = lauf.get("started_at") or 0
+        if (info is None or info.get("state_key") != SYSTEM_KEY) and time.time() - gestartet > SYSTEM_START_FRIST_S:
+            # Der Lauf kann zwischen den beiden Abfragen fertig geworden sein.
+            lauf = _lese_json_dict(SYSTEM_LAUF_PATH)
+            if lauf.get("done") is False:
+                lauf.update(done=True, ok=False, finished_at=gestartet, progress=None,
+                            detail="Der Vorgang wurde unterbrochen (Neustart oder Stromausfall?). Bitte noch "
+                                   "einmal starten, Angefangenes wird dabei zuerst abgeschlossen.")
+    return lauf
+
+
+def _set_system_lauf(**felder):
+    lauf = _lese_json_dict(SYSTEM_LAUF_PATH)
+    lauf.update(felder)
+    _schreibe_json_atomar(SYSTEM_LAUF_PATH, lauf)
+
+
+def _system_platz_fehler():
+    for pfad, minimum in (("/", SYSTEM_MIN_FREI), (BOOT_DIR, SYSTEM_MIN_FREI_BOOT)):
+        try:
+            frei = shutil.disk_usage(pfad).free
+        except OSError:
+            continue
+        if frei < minimum:
+            return (f"Zu wenig freier Speicherplatz auf {pfad}: {frei // 1048576} MB frei, "
+                    f"mindestens {minimum // 1048576} MB nötig.")
+    return None
+
+
+def start_system_upgrade():
+    """Knopf "Jetzt alle Pakete aktualisieren". Liefert (True, None) oder
+    (False, Fehlertext)."""
+    with _SYSTEM_START_LOCK:  # Doppeltippen
+        if update_lock_holder():
+            return False, busy_message()
+        if system_lauf_status().get("done") is False:
+            return False, "Die Systemupdates werden gerade schon gestartet."
+        for app in load_apps():
+            if app_is_busy(app):
+                return False, f"{app['label']} arbeitet gerade (z. B. Tür offen). Bitte danach erneut versuchen."
+        fehler = _system_platz_fehler()
+        if fehler:
+            return False, fehler
+        _schreibe_json_atomar(SYSTEM_LAUF_PATH, {
+            "done": False, "ok": None, "detail": None, "progress": "Wird gestartet …",
+            "what": SYSTEM_WHAT, "started_at": time.time(), "finished_at": None})
+        # Der Unit-Name passt absichtlich auf "setup-portal-install-*": darauf
+        # achten die systemneustart.py der Apps schon heute.
+        fehler = _systemd_run("setup-portal-install-systemupdates", "--system-upgrade")
+        if fehler:
+            fehler = f"Konnte nicht gestartet werden: {fehler}"
+            _set_system_lauf(done=True, ok=False, detail=fehler, finished_at=time.time())
+            return False, fehler
+        return True, None
+
+
+def run_system_upgrade():
+    """CLI --system-upgrade, gestartet von start_system_upgrade()."""
+    lock = acquire_update_lock_waiting(SYSTEM_WHAT, 30, SYSTEM_KEY)
+    if not lock:
+        _set_system_lauf(done=True, ok=False, detail=busy_message(), finished_at=time.time())
+        return False
+    with lock:
+        try:
+            ok, detail = _system_upgrade_locked()
+        except Exception as e:
+            ok, detail = False, f"Unerwarteter Fehler: {e}"
+        _set_system_lauf(done=True, ok=ok, detail=detail, progress=None, finished_at=time.time())
+    print(f"{SYSTEM_WHAT}: {'ok' if ok else 'FEHLER'}: {detail}", file=sys.stderr)
+    return ok
+
+
+def _system_upgrade_locked():
+    def fehlschlag(was, ausgabe):
+        return False, f"{was} fehlgeschlagen:\n{ausgabe.strip()[-800:]}"
+
+    # Rest eines abgebrochenen Laufs zuerst abschliessen, sonst verweigert apt alles.
+    _set_system_lauf(progress="Paketverwaltung wird geprüft …")
+    # Nur bei Bedarf: "dpkg --configure" wartet nicht auf einen anderen apt-Lauf.
+    ok, ausgabe = _apt(["dpkg", "--audit"], timeout=120)
+    if not ok or ausgabe.strip():
+        ok, ausgabe = _apt(["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"])
+    if not ok:
+        return fehlschlag("Prüfen der Paketverwaltung (dpkg --configure -a)", ausgabe)
+    _set_system_lauf(progress="Paketlisten werden geladen …")
+    ok, ausgabe = _apt(["apt-get", *APT_OPTIONEN, "update"], timeout=1200)
+    if not ok:
+        return fehlschlag("Laden der Paketlisten", ausgabe)
+    stand = pruefe_systempakete()
+    if stand.get("fehler"):
+        return False, stand["fehler"]
+    anzahl = len(stand["pakete"])
+    if not anzahl:
+        return True, "Keine Updates zu installieren." + _gehalten_satz(stand)
+    # Getrennt herunterladen: das darf per Timeout abbrechen, das Installieren
+    # danach nie - ein mittendrin beendetes dpkg hinterlaesst halbe Pakete.
+    _set_system_lauf(progress=f"{anzahl} Pakete werden heruntergeladen …")
+    ok, ausgabe = _apt(["apt-get", *APT_OPTIONEN, "-y", "--download-only", *APT_UPGRADE], timeout=2400)
+    if not ok:
+        return fehlschlag("Herunterladen", ausgabe)
+    _set_system_lauf(progress=f"{anzahl} Pakete werden installiert … Bitte nicht den Strom trennen.")
+    # Startet das Upgrade App-Dienste neu, darf sich kein Passwort-Reset-Fenster oeffnen.
+    markiere_auto_neustart(["alle"])
+    ok, ausgabe = _apt(["apt-get", *APT_OPTIONEN, "-y", *APT_UPGRADE])
+    markiere_auto_neustart(["alle"])
+    _set_system_lauf(progress="Ergebnis wird geprüft …")
+    stand = pruefe_systempakete()
+    if not ok:
+        return fehlschlag("Installieren", ausgabe)
+    grund = system_neustart_grund()
+    return True, (f"{anzahl} {'Paket' if anzahl == 1 else 'Pakete'} aktualisiert."
+                  + (f" Neustart nötig: {grund}." if grund else "") + _gehalten_satz(stand))
+
+
+def _gehalten_satz(stand):
+    n = len(stand.get("gehalten") or [])
+    return f" {n} {'Paket' if n == 1 else 'Pakete'} zurückgehalten, siehe Karte „Systemupdates“." if n else ""
+
+
+def _kernel_veraltet():
+    """Wie kernel_veraltet() in systemneustart.py der Apps: gibt es zur
+    laufenden Kernel-Variante einen neueren installierten Kernel?"""
+    zerlegen = lambda name: re.match(r"^(\d+(?:\.\d+)*)(.*)$", name)
+    zahlen = lambda version: [int(t) for t in version.split(".")]
+    laufend = zerlegen(os.uname().release)
+    if not laufend:
+        return False
+    for pfad in glob.glob(os.path.join(MODULES_DIR, "*")):
+        t = zerlegen(os.path.basename(pfad))
+        if t and t.group(2) == laufend.group(2) and zahlen(t.group(1)) > zahlen(laufend.group(1)):
+            return True
+    return False
+
+
+def system_neustart_grund():
+    if _kernel_veraltet():
+        return "neuer Kernel"
+    if os.path.exists(REBOOT_REQUIRED_PATH):
+        return "Systemupdate"
+    return None
+
+
+def _paket_liste_html(eintraege):
+    """eintraege: [(name, Zusatztext)] - Kernel und Kamera zuerst und markiert."""
+    def rang(name):
+        return 0 if KAMERA_PAKET_RE.match(name) else 1 if KERNEL_PAKET_RE.match(name) else 2
+    marken = {0: " " + _version_pill("Kamera", "warn"), 1: " " + _version_pill("Kernel/Firmware", "warn"), 2: ""}
+    return '<ul class="small" style="padding-left:1.2rem; overflow-wrap:anywhere;">' + "".join(
+        f'<li>{html.escape(name)}{marken[rang(name)]}'
+        + (f'<br><span class="muted">{html.escape(zusatz)}</span>' if zusatz else "") + "</li>"
+        for name, zusatz in sorted(eintraege, key=lambda e: (rang(e[0]), e[0]))) + "</ul>"
+
+
+def render_system_card(apps):
+    if not IS_PI:
+        return ""
+    stand = _lese_json_dict(SYSTEM_PAKETE_PATH)
+    pakete, gehalten = stand.get("pakete") or [], stand.get("gehalten") or []
+    zeit = lambda ts: time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
+    if "pakete" not in stand:
+        pill = _version_pill("noch nicht geprüft", "warn")
+    elif pakete:
+        pill = _version_pill(f"{len(pakete)} Updates" if len(pakete) > 1 else "1 Update", "warn")
+    else:
+        pill = _version_pill("aktuell", "ok") if not gehalten else _version_pill(f"{len(gehalten)} zurückgehalten", "warn")
+    teile = []
+    if stand.get("geprueft"):
+        teile.append(f"Zuletzt geprüft: {zeit(stand['geprueft'])}")
+    try:
+        teile.append(f"Letzte Paketänderung: {zeit(os.path.getmtime(DPKG_LOG))}")
+    except OSError:
+        pass
+    grund = system_neustart_grund()
+    teile.append(f"Neustart nötig: <strong>{'ja, ' + grund if grund else 'nein'}</strong>")
+    fehler = (f'<div class="msg warn small">ℹ️ {html.escape(stand["fehler"])}</div>' if stand.get("fehler") else "")
+    listen = ""
+    if pakete:
+        listen += (f'<details class="more"><summary>Wartende Pakete ({len(pakete)})</summary>'
+                   + _paket_liste_html([(p["name"], f'{p["alt"]} → {p["neu"]}' if p["alt"] else f'neu: {p["neu"]}')
+                                        for p in pakete]) + "</details>")
+    if gehalten:
+        listen += (f'<details class="more"><summary>Zurückgehalten ({len(gehalten)})</summary>'
+                   '<p class="muted small">Diese Updates würden ein anderes Paket entfernen oder ersetzen. '
+                   'Das macht der Knopf absichtlich nicht.</p>'
+                   + _paket_liste_html([(n, "") for n in gehalten]) + "</details>")
+    # Mit HonigBox auf dem Pi steuert sie den Neustart, BeeTown zeigt dann nur einen Hinweis.
+    ids = {a["id"]: a for a in apps}
+    app = ids.get("honigbox") or ids.get("imkerei")
+    wo = (f'<p class="muted small">Automatischer Neustart: einstellbar in {html.escape(app["label"])} '
+          'unter Einstellungen → Systemupdates.</p>' if app else "")
+    return f"""
+<div class="msg app-section">
+<h2>🛡️ Systemupdates</h2>
+<div class="ver-line">Raspberry Pi {pill}</div>
+<p class="small">{"<br>".join(teile)}</p>
+{fehler}
+{listen}
+<button type="button" class="{'' if pakete else 'btn-small btn-quiet'}" style="margin-top:.9rem;" onclick="return startSystemUpgrade()">⬇ Jetzt alle Pakete aktualisieren</button>
+<p class="muted small">Sicherheitsupdates kommen automatisch einmal pro Woche. Für alles andere, z. B. Kernel
+und Firmware, ist dieser Knopf da.</p>
+{wo}
+</div>"""
+
+
 def _version_pill(text, kind):
     """Kleine Status-Marke neben der installierten Version (kind: ok/warn/err)."""
     return f'<span class="pill pill-{kind}">{html.escape(text)}</span>'
@@ -3974,7 +4344,8 @@ def render_run_status():
     info = update_lock_info()
     if info is not None:
         key = info.get("state_key")
-        if key and _update_state(key).get("done") is False:
+        zustand = system_lauf_status() if key == SYSTEM_KEY else _update_state(key) if key else {}
+        if zustand.get("done") is False:
             what = info.get("what") or "Vorgang"
             return "", f"resumeJob({_js_literal(key)}, {_js_literal(what)});"
         elapsed = update_lock_elapsed_s(info)
@@ -3987,7 +4358,7 @@ def render_run_status():
             f'<div id="lock-long">{long_hint}</div></div>')
         return html_block, "watchLock();"
     latest = None
-    for state in UPDATE_STATE.values():
+    for state in [*UPDATE_STATE.values(), system_lauf_status()]:
         if state.get("done") and state.get("what") and isinstance(state.get("finished_at"), (int, float)):
             if latest is None or state["finished_at"] > latest["finished_at"]:
                 latest = state
@@ -4034,6 +4405,7 @@ def render_update_overview(message=""):
         can_reboot="true" if IS_PI else "false",
         long_running_hint=_js_literal(LONG_RUNNING_HINT),
         app_sections=app_sections,
+        system_card=render_system_card(apps),
         self_update_card=self_update_card,
     )
 
@@ -4341,12 +4713,12 @@ class BaseHandler(BaseHTTPRequestHandler):
             # _update_state() legt bei unbekannten IDs per setdefault() einen
             # neuen Eintrag an - ohne diese Pruefung koennte ein Scan ueber
             # beliebige Pfade UPDATE_STATE unbegrenzt wachsen lassen (Prozess-
-            # Lebensdauer, kein Neustart). "_all" ist der einzige erlaubte
-            # Pseudo-Schluessel neben echten App-IDs.
-            if app_id != "_all" and not get_app(app_id):
+            # Lebensdauer, kein Neustart). "_all" und SYSTEM_KEY sind die
+            # einzigen Pseudo-Schluessel neben echten App-IDs.
+            if app_id not in ("_all", SYSTEM_KEY) and not get_app(app_id):
                 self._send_json({"done": True, "ok": None, "detail": None})
                 return
-            state = dict(_update_state(app_id))
+            state = system_lauf_status() if app_id == SYSTEM_KEY else dict(_update_state(app_id))
             if state.get("done") is False and isinstance(state.get("started_at"), (int, float)):
                 state["elapsed_s"] = int(time.time() - state["started_at"])
                 state["long_running_s"] = LONG_RUNNING_S
@@ -4577,6 +4949,13 @@ class BaseHandler(BaseHTTPRequestHandler):
                               _run_companion_install_in_background, companion)
             self._send_json({"started": True})
             return
+        if path == "/update/system":
+            if not IS_PI:
+                self._not_found()
+                return
+            started, error = start_system_upgrade()
+            self._send_json({"started": True} if started else {"started": False, "error": error})
+            return
         if path == "/update/run-all":
             self._start_update_job("_all", "Alle aktualisieren", _run_update_all_in_background)
             return
@@ -4672,6 +5051,7 @@ class BaseHandler(BaseHTTPRequestHandler):
 
 def main():
     _load_update_state_at_start()
+    starte_system_check(nur_wenn_unbekannt=True)
     server = ThreadingHTTPServer((HOST, PORT_LANDING), BaseHandler)
     print(f"Pi-Setup-Seite (v{PORTAL_VERSION}) laeuft dauerhaft auf {HOST}:{PORT_LANDING}", file=sys.stderr)
     server.serve_forever()
@@ -4698,7 +5078,12 @@ if __name__ == "__main__":
             print("Nutzung: setup_portal.py --auto-install-sh <registrierte app-id>", file=sys.stderr)
             sys.exit(1)
         run_auto_install_sh(app)
+    elif "--system-check" in sys.argv:
+        run_system_check()
+    elif "--system-upgrade" in sys.argv:
+        sys.exit(0 if run_system_upgrade() else 1)
     elif "--self-update" in sys.argv:
+        starte_system_check()
         _self_update()
     else:
         main()
